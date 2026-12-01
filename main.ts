@@ -1,16 +1,18 @@
 // Causal, deterministic multi-horizon volatility-normalized trend bot for cbBTC/USDC
 // on 1-minute Orca Whirlpool bars (agent-fun/bars-replay/v1).
 //
-// Core design:
+// Core design (v2 optimization pass):
 // - Tracks three exponentially-weighted moving-average trend horizons (15/55, 25/90, 45/150)
 //   normalized by realized EWMA log-return volatility so thresholds adapt automatically to
 //   calm vs turbulent regimes.
-// - Prevents chasing vertical short-squeeze blowoffs via a vol-normalized extension cap
-//   and gates fast-horizon entries when the macro horizon is deeply bearish.
-// - Holds through normal intraday pullbacks while macro momentum remains constructive,
-//   paired with a volatility-scaled trailing stop and hard entry stop-loss.
-// - Executes entries and exits using depth-aware TWAP slices sized against latest close depth
-//   (c_depth) to cut constant-product price impact from ~33 bps to ~16-18 bps round trip.
+// - Prevents chasing vertical short-squeeze blowoffs via a vol-normalized extension cap,
+//   gates fast-horizon entries when the macro horizon is deeply bearish, and lowers the
+//   fast re-entry bar once macro + medium horizons confirm a healthy uptrend.
+// - Protects capital with manipulation-resistant close-median peak tracking, a volatility-scaled
+//   trailing stop, and a volatility-scaled hard stop-loss that splits non-catastrophic stop-outs
+//   across 2 bars to halve constant-product pool impact.
+// - Executes entries and exits using depth-aware, 1-bar-momentum-tilted TWAP slices sized
+//   against exact harmonic close depth (c_depth).
 
 import {
   BPS,
@@ -50,10 +52,13 @@ const MIN_VOL = 0.0003;
 const INIT_VOL = 0.0006;
 
 const ENTER_Z = 0.55;
+const BULL_REENTRY_Z = 0.30;
+const BULL_MACRO_Z = 0.25;
 const EXIT_Z = -0.30;
 const MAX_EXT_Z = 2.4;
 const SLOW_BEAR_GATE = -0.45;
 const SLOW_HOLD_Z = 0.10;
+const FAST_WARMUP_MIN = 10;
 
 const SLEEVE_COOLDOWN = 8;
 const STOP_SLEEVE_COOLDOWN = 15;
@@ -62,10 +67,17 @@ const PORT_STOP_COOLDOWN = 18;
 const VOL_TRAIL_MULT = 22.0;
 const TRAIL_MIN_BPS = 95.0;
 const TRAIL_MAX_BPS = 150.0;
-const HARD_STOP_BPS = 95.0;
+const VOL_HARD_STOP_MULT = 15.0;
+const HARD_STOP_MIN_BPS = 70.0;
+const HARD_STOP_MAX_BPS = 130.0;
+const CRASH_LOSS_BPS = 140.0;
+const CRASH_DD_BPS = 165.0;
 
-const TWAP_BUY_IMPACT_BPS = 2.2;
-const TWAP_SELL_IMPACT_BPS = 2.2;
+const TWAP_BUY_IMPACT_BPS = 1.85;
+const TWAP_SELL_IMPACT_BPS = 1.85;
+const MOM_TILT_THRESHOLD_BPS = 2.5;
+const MOM_TILT_FAST_MULT = 1.35;
+const MOM_TILT_SLOW_MULT = 0.75;
 const MIN_REBAL_FRAC = 0.14;
 
 const BUY_MAX_SLIPPAGE_BPS = 120;
@@ -109,6 +121,7 @@ class TrendStrategy {
   entryPx = 0;
   peakPx = 0;
   portCooldown = 0;
+  exitingUrgentBars = 0;
   filledTrades = 0;
   probeActive = false;
 
@@ -133,9 +146,10 @@ class TrendStrategy {
     const bar = batch.bars.find((b) => b.symbol === this.symbol);
     if (bar === undefined) return [];
 
+    const openPx = Number(bar.o) / this.priceDiv;
     const closePx = Number(bar.c) / this.priceDiv;
-    const highPx = Number(bar.h) / this.priceDiv;
-    if (!(closePx > 0)) return [];
+    if (!(closePx > 0) || !(openPx > 0)) return [];
+    const barOcBps = (closePx / openPx - 1) * 10_000;
 
     this.barsSeen++;
     if (!this.initialized) {
@@ -175,16 +189,19 @@ class TrendStrategy {
 
     const scoredSeq = batch.seq - state.warmupBars;
     const isOneMinute = state.hello.bar_interval === '1m';
+    const midZ = zScores[1]!;
     const slowZ = zScores[HORIZONS.length - 1]!;
     for (let i = 0; i < HORIZONS.length; i++) {
       const spec = HORIZONS[i]!;
       const st = this.horizons[i]!;
-      if (this.barsSeen - 1 < Math.floor(spec.slow / 3)) continue;
+      const minWarm = i === 0 ? FAST_WARMUP_MIN : Math.floor(spec.slow / 3);
+      if (this.barsSeen - 1 < minWarm) continue;
 
       const z = zScores[i]!;
       const ext = extScores[i]!;
       if (!st.active) {
-        if (st.cooldown === 0 && this.portCooldown === 0 && z > ENTER_Z && closePx > st.emaFast && ext <= MAX_EXT_Z) {
+        const reqEnterZ = i === 0 && slowZ > BULL_MACRO_Z && midZ > 0 ? BULL_REENTRY_Z : ENTER_Z;
+        if (st.cooldown === 0 && this.portCooldown === 0 && z > reqEnterZ && closePx > st.emaFast && ext <= MAX_EXT_Z) {
           if (i === 0 && slowZ < SLOW_BEAR_GATE) continue;
           st.active = true;
         }
@@ -196,6 +213,15 @@ class TrendStrategy {
 
     const held = state.positions.get(this.symbol);
     const hasPos = held !== undefined && held.qty > 0n;
+
+    // Complete an active 2-bar urgent stop-out before resuming normal signal checks.
+    if (this.exitingUrgentBars > 0) {
+      if (!hasPos) {
+        this.exitingUrgentBars = 0;
+      } else {
+        return this.executeTargetWeight(state, 0.0, this.exitingUrgentBars, barOcBps);
+      }
+    }
 
     // Guardrail probe: if no trades occurred by minute 1390 of a 24h 1m window,
     // execute a tiny 2x min-notional buy and flatten it 2 bars later.
@@ -258,24 +284,28 @@ class TrendStrategy {
     }
 
     if (hasPos) {
+      // Track peak on manipulation-resistant close median rather than 1-slot intrabar high wicks.
       if (this.entryPx <= 0) {
         this.entryPx = closePx;
         this.peakPx = closePx;
-      } else if (highPx > this.peakPx) {
-        this.peakPx = highPx;
+      } else if (closePx > this.peakPx) {
+        this.peakPx = closePx;
       }
 
       const ddBps = (1 - closePx / this.peakPx) * 10_000;
       const lossBps = (1 - closePx / this.entryPx) * 10_000;
       const effTrailBps = clamp(VOL_TRAIL_MULT * vol * 10_000, TRAIL_MIN_BPS, TRAIL_MAX_BPS);
+      const effHardStopBps = clamp(VOL_HARD_STOP_MULT * vol * 10_000, HARD_STOP_MIN_BPS, HARD_STOP_MAX_BPS);
 
-      if (lossBps >= HARD_STOP_BPS || ddBps >= effTrailBps) {
+      if (lossBps >= effHardStopBps || ddBps >= effTrailBps) {
         for (const st of this.horizons) {
           st.active = false;
           st.cooldown = STOP_SLEEVE_COOLDOWN;
         }
         this.portCooldown = PORT_STOP_COOLDOWN;
-        return this.executeTargetWeight(state, 0.0, true);
+        const urgentBars = lossBps >= CRASH_LOSS_BPS || ddBps >= CRASH_DD_BPS ? 1 : 2;
+        this.exitingUrgentBars = urgentBars;
+        return this.executeTargetWeight(state, 0.0, urgentBars, barOcBps);
       }
     } else {
       this.entryPx = 0;
@@ -286,10 +316,15 @@ class TrendStrategy {
       }
     }
 
-    return this.executeTargetWeight(state, targetWeight, false);
+    return this.executeTargetWeight(state, targetWeight, 0, barOcBps);
   }
 
-  private executeTargetWeight(state: BarsState, targetWeight: number, urgent: boolean): OrderInput[] {
+  private executeTargetWeight(
+    state: BarsState,
+    targetWeight: number,
+    urgentBars: number,
+    barOcBps: number,
+  ): OrderInput[] {
     const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
     const held = state.positions.get(this.symbol);
     const qty = held?.qty ?? 0n;
@@ -308,6 +343,17 @@ class TrendStrategy {
     const effDepth = 1 / invDepthSum;
     const baseSlip = state.hello.fees.slippage_bps;
 
+    // Tilt non-urgent TWAP slice budgets along short-horizon 1-bar momentum continuation.
+    let buyImpactBps = TWAP_BUY_IMPACT_BPS;
+    let sellImpactBps = TWAP_SELL_IMPACT_BPS;
+    if (barOcBps > MOM_TILT_THRESHOLD_BPS) {
+      buyImpactBps *= MOM_TILT_FAST_MULT;
+      sellImpactBps *= MOM_TILT_SLOW_MULT;
+    } else if (barOcBps < -MOM_TILT_THRESHOLD_BPS) {
+      buyImpactBps *= MOM_TILT_SLOW_MULT;
+      sellImpactBps *= MOM_TILT_FAST_MULT;
+    }
+
     const safeSlipBps = (amount: bigint, floorBps: number): number => {
       const estImp = Number(state.impactBps(this.symbol, amount) ?? 0n);
       const needed = Math.ceil(baseSlip + estImp + 60);
@@ -316,7 +362,7 @@ class TrendStrategy {
 
     if (targetWeight <= 0.001) {
       if (qty <= 0n) return [];
-      if (urgent) {
+      if (urgentBars === 1) {
         const sell: SellInput = {
           side: 'sell',
           symbol: this.symbol,
@@ -325,7 +371,26 @@ class TrendStrategy {
         };
         return [sell];
       }
-      const sliceVal = maxBigInt(minNotional, BigInt(Math.floor((effDepth * TWAP_SELL_IMPACT_BPS) / 10_000)));
+      if (urgentBars === 2) {
+        const smallExitCap = maxBigInt(minNotional * 4n, BigInt(Math.floor((effDepth * 4.0) / 10_000)));
+        if (posVal <= smallExitCap) {
+          return [{
+            side: 'sell',
+            symbol: this.symbol,
+            qty,
+            max_slippage_bps: safeSlipBps(posVal, URGENT_SELL_SLIPPAGE_BPS),
+          }];
+        }
+        const halfVal = maxBigInt(minNotional, posVal / 2n);
+        const halfQty = maxBigInt(1n, (qty * halfVal) / maxBigInt(1n, posVal));
+        return [{
+          side: 'sell',
+          symbol: this.symbol,
+          qty: halfQty,
+          max_slippage_bps: safeSlipBps(halfVal, URGENT_SELL_SLIPPAGE_BPS),
+        }];
+      }
+      const sliceVal = maxBigInt(minNotional, BigInt(Math.floor((effDepth * sellImpactBps) / 10_000)));
       if (posVal <= (sliceVal * 14n) / 10n) {
         return [{
           side: 'sell',
@@ -348,7 +413,8 @@ class TrendStrategy {
     const clampedTarget = clamp(targetWeight, 0, maxWeightFrac);
     const curWeight = Number(posVal) / Number(equity);
     const diffWeight = clampedTarget - curWeight;
-    const nearFullResidual = clampedTarget >= maxWeightFrac - 0.01 && state.cash > maxBigInt(minNotional * 5n, equity / 20n);
+    const nearFullResidual =
+      clampedTarget >= maxWeightFrac - 0.01 && state.cash > maxBigInt(minNotional * 5n, equity / 100n);
     if (Math.abs(diffWeight) < MIN_REBAL_FRAC && !nearFullResidual) return [];
 
     if (diffWeight > 0) {
@@ -359,12 +425,12 @@ class TrendStrategy {
       if (need > room) need = room;
       if (need < minNotional) return [];
 
-      const sliceCap = maxBigInt(minNotional, BigInt(Math.floor((effDepth * TWAP_BUY_IMPACT_BPS) / 10_000)));
+      const sliceCap = maxBigInt(minNotional, BigInt(Math.floor((effDepth * buyImpactBps) / 10_000)));
       let amt = need < sliceCap ? need : sliceCap;
       const residual = need - amt;
-      const residualFloor = maxBigInt(minNotional * 5n, equity / 15n);
+      const residualFloor = maxBigInt(minNotional * 5n, equity / 18n);
       const fullImpactBps = (Number(need) / effDepth) * 10_000;
-      if (residual < residualFloor && fullImpactBps <= TWAP_BUY_IMPACT_BPS * 2.2) {
+      if (residual < residualFloor && fullImpactBps <= buyImpactBps * 2.2) {
         amt = need;
       }
       if (amt < minNotional) return [];
@@ -383,8 +449,8 @@ class TrendStrategy {
     const sellValNeed = posVal > targetVal ? posVal - targetVal : 0n;
     if (sellValNeed < minNotional) return [];
 
-    const sliceVal = maxBigInt(minNotional, BigInt(Math.floor((effDepth * TWAP_SELL_IMPACT_BPS) / 10_000)));
-    const amtVal = urgent ? sellValNeed : (sellValNeed < sliceVal ? sellValNeed : sliceVal);
+    const sliceVal = maxBigInt(minNotional, BigInt(Math.floor((effDepth * sellImpactBps) / 10_000)));
+    const amtVal = urgentBars > 0 ? sellValNeed : (sellValNeed < sliceVal ? sellValNeed : sliceVal);
     let sellQty = (qty * amtVal) / maxBigInt(1n, posVal);
     if (sellQty <= 0n) return [];
     if (posVal - amtVal < minNotional * 2n) sellQty = qty;
@@ -394,7 +460,7 @@ class TrendStrategy {
       side: 'sell',
       symbol: this.symbol,
       qty: sellQty,
-      max_slippage_bps: safeSlipBps(amtVal, urgent ? URGENT_SELL_SLIPPAGE_BPS : SELL_MAX_SLIPPAGE_BPS),
+      max_slippage_bps: safeSlipBps(amtVal, urgentBars > 0 ? URGENT_SELL_SLIPPAGE_BPS : SELL_MAX_SLIPPAGE_BPS),
     }];
   }
 }
